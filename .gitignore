@@ -1,0 +1,17 @@
+# Terraform local cache & state files (never commit!)
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl
+*.tfvars
+
+# Environment & secrets
+.env
+*.pem
+*.key
+
+# Python cache
+__pycache__/
+*.pyc
+.venv/
+venv/

@@ -1,0 +1,52 @@
+name: EDXSO DevSecOps & IaC Security Pipeline
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  security-and-iac-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Gate 1 (RELEASE BLOCKER): Prevent hardcoded localhost:8000 bug (Task 5 Root Cause)
+      - name: Block Hardcoded Localhost URLs
+        run: |
+          if grep -rn "localhost:8000" app/ main.tf variable.tf 2>/dev/null; then
+            echo "ERROR: Hardcoded localhost:8000 found! Blocking release."
+            exit 1
+          fi
+          echo "PASS: No hardcoded localhost URLs found."
+
+      # Gate 2 (RELEASE BLOCKER): Secret Scanning with Gitleaks (Task 7)
+      - name: Secret Scan (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Gate 3 (RELEASE BLOCKER): Terraform Validation
+      - name: Terraform Format & Validate
+        uses: hashicorp/setup-terraform@v3
+      - name: Run Terraform Validate
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+      # Gate 4 (RELEASE BLOCKER): Build & Scan Container Image with Trivy (Task 7)
+      - name: Build Docker Image
+        run: docker build -t edxso-video-studio:ci ./app
+
+      - name: Trivy Container & Dependency Vulnerability Scan
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: "edxso-video-studio:ci"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "CRITICAL,HIGH"

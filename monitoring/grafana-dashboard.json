@@ -1,0 +1,50 @@
+{
+  "title": "EDXSO AI Video Studio - Production Observability",
+  "schemaVersion": 38,
+  "version": 1,
+  "panels": [
+    {
+      "id": 1,
+      "title": "1. Request Rate (req/s)",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 0, "w": 8, "h": 8 },
+      "targets": [{ "expr": "sum(rate(api_requests_total[1m]))", "legendFormat": "Total Req/s" }]
+    },
+    {
+      "id": 2,
+      "title": "2. API Error Rate (4xx/5xx)",
+      "type": "timeseries",
+      "gridPos": { "x": 8, "y": 0, "w": 8, "h": 8 },
+      "targets": [{ "expr": "sum(rate(api_requests_total{status=~\"4..|5..\"}[1m]))", "legendFormat": "Errors/s" }]
+    },
+    {
+      "id": 3,
+      "title": "3. Response Time (p95 Latency sec)",
+      "type": "timeseries",
+      "gridPos": { "x": 16, "y": 0, "w": 8, "h": 8 },
+      "targets": [{ "expr": "histogram_quantile(0.95, sum(rate(api_request_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p95 Latency" }]
+    },
+    {
+      "id": 4,
+      "title": "4. Redis Queue Length (Pending Jobs)",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 8, "w": 8, "h": 8 },
+      "targets": [{ "expr": "redis_queue_length", "legendFormat": "Queued Jobs" }]
+    },
+    {
+      "id": 5,
+      "title": "5. Video Job Failure Rate",
+      "type": "timeseries",
+      "gridPos": { "x": 8, "y": 8, "w": 8, "h": 8 },
+      "targets": [{ "expr": "rate(video_jobs_failed_total[5m])", "legendFormat": "Failed Jobs/s" }]
+    },
+    {
+      "id": 6,
+      "title": "6. Worker Health (1 = UP, 0 = DOWN)",
+      "type": "stat",
+      "gridPos": { "x": 16, "y": 8, "w": 8, "h": 8 },
+      "targets": [{ "expr": "video_worker_up", "legendFormat": "Worker Status" }]
+    }
+  ]
+}
+
