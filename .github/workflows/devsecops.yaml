@@ -42,6 +42,12 @@ jobs:
       - name: Build Docker Image
         run: docker build -t edxso-video-studio:ci ./app
 
+      # Temporary debug step: find where the old setuptools comes from
+      - name: Find old setuptools
+        run: |
+          docker run --rm --user root edxso-video-studio:ci sh -c \
+          'grep -rl "70\.3\.0" /usr/local /usr/lib /usr/share 2>/dev/null | head -20'
+
       - name: Trivy Container & Dependency Vulnerability Scan
         uses: aquasecurity/trivy-action@master
         with:
