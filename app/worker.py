@@ -1,6 +1,3 @@
-
-Worker
- · PY
 import os, json, time, random, logging, threading
 from contextlib import contextmanager
  
@@ -119,7 +116,7 @@ def reconcile():
         lost = cur.fetchall()
     for job_id, attempt in stale:
         handle_failure(job_id, attempt, "Worker stopped during job")
-    for (job_id,) in lost:
+    for (job_id,) in (lost if r.llen(QUEUE) == 0 else []):
         r.rpush(QUEUE, job_id)
  
  

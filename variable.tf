@@ -21,3 +21,8 @@ variable "db_password" {
   description = "PostgreSQL password via TF_VAR_db_password"
   sensitive   = true
 }
+
+variable "api_keys" {
+  type      = string
+  sensitive = true
+}

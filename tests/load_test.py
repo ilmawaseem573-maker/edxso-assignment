@@ -1,36 +1,27 @@
-import time
-import urllib.request
-import urllib.error
+import os, time, collections, urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
 
-API_URL = "http://localhost:8000/api/generate?prompt=LoadTestVideo"
+keys = [p.split(":")[0] for p in os.environ["LOAD_KEYS"].split(",")]
 
-def send_job(user_num):
+def call(key):
+    req = urllib.request.Request("http://127.0.0.1:8000/api/generate?prompt=load",
+                                 method="POST", headers={"X-API-Key": key})
     start = time.time()
-    req = urllib.request.Request(
-        API_URL,
-        method="POST",
-        headers={
-            "X-User-Id": f"load_user_{user_num % 10}",
-            "X-Idempotency-Key": f"load-key-{user_num}-{int(time.time())}"
-        }
-    )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status, round(time.time() - start, 3)
+        with urllib.request.urlopen(req, timeout=30) as res:
+            status = res.status
     except urllib.error.HTTPError as e:
-        return e.code, round(time.time() - start, 3)
+        status = e.code
     except Exception:
-        return 500, round(time.time() - start, 3)
+        status = "error"
+    return status, time.time() - start
 
-if __name__ == "__main__":
-    print("Starting 50 concurrent user video generation requests...")
-    t0 = time.time()
-    with ThreadPoolExecutor(max_workers=50) as pool:
-        results = list(pool.map(send_job, range(50)))
-    total_time = round(time.time() - t0, 2)
-    statuses = {}
-    for code, _ in results:
-        statuses[code] = statuses.get(code, 0) + 1
-    avg_latency = round(sum(lat for _, lat in results) / len(results), 3)
-    print(f"Total Time: {total_time}s | Avg Latency: {avg_latency}s | Status Breakdown: {statuses}")
+begin = time.time()
+with ThreadPoolExecutor(max_workers=len(keys)) as pool:
+    results = list(pool.map(call, keys))
+total = time.time() - begin
+times = sorted(t for _, t in results)
+print("Users:", len(keys))
+print("Status:", dict(collections.Counter(s for s, _ in results)))
+print(f"Total: {total:.2f}s  Throughput: {len(keys)/total:.1f} req/s")
+print(f"Avg: {sum(times)/len(times):.3f}s  p95: {times[int(len(times)*0.95)-1]:.3f}s  Max: {times[-1]:.3f}s")

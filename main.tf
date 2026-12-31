@@ -51,6 +51,7 @@ resource "kubernetes_secret" "app_secrets" {
 
   data = {
     POSTGRES_PASSWORD = var.db_password
+    API_KEYS          = var.api_keys
   }
 
   type = "Opaque"
@@ -192,7 +193,7 @@ resource "kubernetes_deployment" "video_api" {
   }
 
   spec {
-    replicas = 2
+    replicas = 1
     selector {
       match_labels = { app = "video-api" }
     }
@@ -208,6 +209,9 @@ resource "kubernetes_deployment" "video_api" {
           image             = "edxso-video-studio:latest"
           image_pull_policy = "IfNotPresent"
           command           = ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+          env_from {
+            secret_ref { name = kubernetes_secret.app_secrets.metadata[0].name }
+          }
 
           port {
             container_port = 8000
@@ -273,7 +277,7 @@ resource "kubernetes_deployment" "video_worker" {
   }
 
   spec {
-    replicas = 2
+    replicas = 1
     selector {
       match_labels = { app = "video-worker" }
     }
@@ -309,7 +313,7 @@ resource "kubernetes_deployment" "video_worker" {
           }
 
           resources {
-            requests = { cpu = "200m", memory = "256Mi" }
+            requests = { cpu = "50m", memory = "256Mi" }
             limits   = { cpu = "500m", memory = "512Mi" }
           }
         }

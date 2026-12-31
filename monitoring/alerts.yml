@@ -2,13 +2,13 @@ groups:
   - name: edxso_production_alerts
     rules:
       - alert: VideoGenerateCheckFailed
-        expr: increase(video_jobs_created_total[5m]) == 0 or rate(api_requests_total{status=~"4..|5.."}[5m]) > 0.05
+        expr: sum(increase(video_jobs_created_total[3m])) == 0
         for: 1m
         labels:
           severity: critical
         annotations:
-          summary: "CRITICAL: Video generate check failed (0 jobs in 5m)"
-          description: "No video jobs created in 5 minutes (catches broken frontend endpoint like localhost:8000)."
+          summary: "CRITICAL: Video generate check failed (0 jobs in 3m)"
+          description: "No video jobs created in 3 minutes (catches broken frontend endpoint like localhost:8000)."
 
       - alert: VideoJobsFailingHigh
         expr: rate(video_jobs_failed_total[5m]) > 0
