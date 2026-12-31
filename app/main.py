@@ -1,169 +1,216 @@
+Main
+ · PY
 import os, json, time, uuid, logging
-from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import PlainTextResponse
+from contextlib import contextmanager
+ 
 import redis, psycopg2
-from prometheus_client import Counter, Histogram, Gauge, generate_latest
-
-# Structured JSON Logger
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import Response
+from prometheus_client import Counter, Histogram, Gauge, generate_latest, CONTENT_TYPE_LATEST
+ 
+ 
 class JsonFormatter(logging.Formatter):
     def format(self, record):
-        log_data = {
+        data = {
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "level": record.levelname,
             "message": record.getMessage(),
         }
-        if hasattr(record, "extra_fields"):
-            log_data.update(record.extra_fields)
-        return json.dumps(log_data)
-
+        data.update(getattr(record, "extra_fields", {}))
+        return json.dumps(data)
+ 
+ 
 logger = logging.getLogger("edxso-api")
 handler = logging.StreamHandler()
 handler.setFormatter(JsonFormatter())
 logger.addHandler(handler)
 logger.setLevel(logging.INFO)
-
+ 
+# Format: "key1:user_alice,key2:user_bob" (comes from a k8s Secret)
+API_KEYS = dict(pair.strip().split(":", 1) for pair in os.environ["API_KEYS"].split(","))
+COST = 10
+ 
 app = FastAPI(title="EDXSO AI Video Studio API")
-
-r = redis.Redis(host=os.getenv("REDIS_HOST", "localhost"), port=int(os.getenv("REDIS_PORT", 6379)), decode_responses=True)
-
-def get_db():
-    return psycopg2.connect(
+r = redis.Redis(host=os.getenv("REDIS_HOST", "localhost"),
+                port=int(os.getenv("REDIS_PORT", "6379")), decode_responses=True)
+ 
+ 
+@contextmanager
+def db():
+    """One transaction: commit on success, rollback on error, always close."""
+    conn = psycopg2.connect(
         host=os.getenv("POSTGRES_HOST", "localhost"),
         port=os.getenv("POSTGRES_PORT", "5432"),
         dbname=os.getenv("POSTGRES_DB", "edxso_studio"),
         user=os.getenv("POSTGRES_USER", "studio_app_user"),
-        password=os.getenv("POSTGRES_PASSWORD", "EdxsoDemoPass123!")
+        password=os.environ["POSTGRES_PASSWORD"],
+        connect_timeout=5,
     )
-
-# Prometheus Metrics
+    try:
+        with conn, conn.cursor() as cur:
+            yield cur
+    finally:
+        conn.close()
+ 
+ 
 REQ_COUNT = Counter("api_requests_total", "Total API requests", ["endpoint", "status"])
 REQ_LATENCY = Histogram("api_request_duration_seconds", "API latency", ["endpoint"])
 JOBS_CREATED = Counter("video_jobs_created_total", "Total video jobs queued")
-AUTH_FAILURES = Counter("api_auth_failures_total", "Unauthorized / IDOR / Rate-limit attempts")
-QUEUE_LENGTH = Gauge("redis_queue_length", "Current pending jobs in Redis")
-
-JOBS_FAILED = Counter("video_jobs_failed_total", "Total failed video jobs")
-WORKER_UP = Gauge("video_worker_up", "1 if worker heartbeat is active, 0 if down")
-STUCK_CREDITS = Gauge("credits_stuck_reserved_total", "Jobs with credits stuck in RESERVED state > 10 mins")
-
-
-# Simple Redis Rate Limiter (Anti-Scraping: max 10 requests per 10 seconds per user)
-def check_rate_limit(user_id: str):
-    key = f"ratelimit:{user_id}"
-    count = r.incr(key)
-    if count == 1:
-        r.expire(key, 10)
-    if count > 10:
-        AUTH_FAILURES.inc()
-        REQ_COUNT.labels(endpoint="rate_limit", status="429").inc()
-        raise HTTPException(status_code=429, detail="Rate limit exceeded (anti-scraping control)")
-
+AUTH_FAILURES = Counter("api_auth_failures_total", "Failed auth or forbidden access")
+QUEUE_LENGTH = Gauge("redis_queue_length", "Pending jobs in Redis")
+JOBS_FAILED = Gauge("video_jobs_failed_total", "Failed video jobs (read from DB)")
+WORKER_UP = Gauge("video_worker_up", "1 if a worker heartbeat exists")
+STUCK_CREDITS = Gauge("credits_stuck_reserved_total", "Credits reserved for over 10 minutes")
+ 
+ 
 @app.on_event("startup")
 def init_db():
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            user_id TEXT PRIMARY KEY,
-            credits INT NOT NULL DEFAULT 100
-        );
-        CREATE TABLE IF NOT EXISTS video_jobs (
-            job_id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
-            idempotency_key TEXT UNIQUE,
-            prompt TEXT NOT NULL,
-            status TEXT NOT NULL,
-            credit_status TEXT NOT NULL,
-            created_at TIMESTAMP DEFAULT NOW()
-        );
-        INSERT INTO users (user_id, credits) VALUES ('user_alice', 100), ('user_bob', 100)
-        ON CONFLICT (user_id) DO NOTHING;
-    """)
-    conn.commit()
-    cur.close()
-    conn.close()
-
+    for attempt in range(30):
+        try:
+            with db() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(1)")  # 2 API pods start together
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS users (
+                        user_id TEXT PRIMARY KEY,
+                        credits INT NOT NULL DEFAULT 100 CHECK (credits >= 0));
+                    CREATE TABLE IF NOT EXISTS video_jobs (
+                        job_id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL REFERENCES users(user_id),
+                        idempotency_key TEXT,
+                        request_id TEXT NOT NULL,
+                        prompt TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        credit_status TEXT NOT NULL,
+                        attempts INT NOT NULL DEFAULT 0,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        UNIQUE (user_id, idempotency_key));
+                """)
+                for user_id in set(API_KEYS.values()):
+                    cur.execute("INSERT INTO users (user_id) VALUES (%s) ON CONFLICT DO NOTHING", (user_id,))
+            return
+        except psycopg2.OperationalError:
+            if attempt == 29:
+                raise
+            time.sleep(2)
+ 
+ 
+@app.middleware("http")
+async def track_requests(request: Request, call_next):
+    start, status = time.time(), 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        route = request.scope.get("route")
+        endpoint = route.path if route else "unknown"
+        if endpoint not in ("/metrics", "/health"):
+            REQ_COUNT.labels(endpoint=endpoint, status=str(status)).inc()
+            REQ_LATENCY.labels(endpoint=endpoint).observe(time.time() - start)
+ 
+ 
+def authenticate(api_key):
+    user_id = API_KEYS.get(api_key or "")
+    if not user_id:
+        AUTH_FAILURES.inc()
+        logger.warning("Authentication failed")
+        raise HTTPException(401, "Invalid or missing API key")
+    return user_id
+ 
+ 
+def check_rate_limit(user_id):
+    key = f"ratelimit:{user_id}"
+    count = r.incr(key)
+    r.expire(key, 10, nx=True)
+    if count > 10:
+        raise HTTPException(429, "Rate limit exceeded")
+ 
+ 
+def find_by_key(user_id, idem_key):
+    with db() as cur:
+        cur.execute("SELECT job_id, status, credit_status FROM video_jobs "
+                    "WHERE user_id = %s AND idempotency_key = %s", (user_id, idem_key))
+        row = cur.fetchone()
+    if row:
+        return {"job_id": row[0], "status": row[1], "credit_status": row[2], "note": "Already created"}
+ 
+ 
 @app.get("/health")
 def health():
     return {"status": "ok"}
-
+ 
+ 
 @app.get("/metrics")
 def metrics():
     QUEUE_LENGTH.set(r.llen("video_jobs_queue"))
     WORKER_UP.set(1 if r.exists("worker_heartbeat") else 0)
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT COUNT(*) FROM video_jobs WHERE credit_status = 'RESERVED' AND created_at < NOW() - INTERVAL '10 minutes'")
-    STUCK_CREDITS.set(cur.fetchone()[0])
-    cur.close()
-    conn.close()
-    return PlainTextResponse(generate_latest())
-
-
-@app.post("/api/generate")
-def generate_video(
-    prompt: str = "Product Ad Demo",
-    x_user_id: str = Header(default=None),
-    x_idempotency_key: str = Header(default=None)
-):
-    start = time.time()
-    req_id = str(uuid.uuid4())
-    if not x_user_id:
-        AUTH_FAILURES.inc()
-        REQ_COUNT.labels(endpoint="/api/generate", status="401").inc()
-        raise HTTPException(status_code=401, detail="Missing X-User-Id authentication header")
-
-    check_rate_limit(x_user_id)
-    conn = get_db()
-    cur = conn.cursor()
-
-    # Idempotency check (prevents double charge on retries)
-    if x_idempotency_key:
-        cur.execute("SELECT job_id, status, credit_status FROM video_jobs WHERE idempotency_key = %s", (x_idempotency_key,))
-        existing = cur.fetchone()
-        if existing:
-            return {"job_id": existing[0], "status": existing[1], "credit_status": existing[2], "note": "Idempotent retry - no double charge"}
-
-    # Reserve 10 credits (Hold, do NOT permanently deduct yet)
-    cur.execute("UPDATE users SET credits = credits - 10 WHERE user_id = %s AND credits >= 10 RETURNING credits", (x_user_id,))
-    row = cur.fetchone()
-    if not row:
-        REQ_COUNT.labels(endpoint="/api/generate", status="402").inc()
-        raise HTTPException(status_code=402, detail="Insufficient credits")
-
-    job_id = f"job_{uuid.uuid4().hex[:8]}"
-    cur.execute(
-        "INSERT INTO video_jobs (job_id, user_id, idempotency_key, prompt, status, credit_status) VALUES (%s, %s, %s, %s, 'QUEUED', 'RESERVED')",
-        (job_id, x_user_id, x_idempotency_key, prompt)
-    )
-    conn.commit()
-    cur.close()
-    conn.close()
-
-    r.rpush("video_jobs_queue", json.dumps({"job_id": job_id, "user_id": x_user_id, "request_id": req_id}))
+    with db() as cur:
+        cur.execute("""SELECT
+            COUNT(*) FILTER (WHERE status = 'FAILED'),
+            COUNT(*) FILTER (WHERE credit_status = 'RESERVED'
+                             AND created_at < NOW() - INTERVAL '10 minutes')
+            FROM video_jobs""")
+        failed, stuck = cur.fetchone()
+    JOBS_FAILED.set(failed)
+    STUCK_CREDITS.set(stuck)
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+ 
+ 
+@app.post("/api/generate", status_code=202)
+def generate_video(prompt: str = "Product Ad Demo",
+                   x_api_key: str = Header(default=None),
+                   x_idempotency_key: str = Header(default=None)):
+    user_id = authenticate(x_api_key)
+    check_rate_limit(user_id)
+ 
+    if x_idempotency_key and (existing := find_by_key(user_id, x_idempotency_key)):
+        return existing
+ 
+    job_id, request_id = f"job_{uuid.uuid4().hex}", str(uuid.uuid4())
+    remaining, duplicate = None, False
+    with db() as cur:  # hold credits and create the job in one transaction
+        cur.execute("UPDATE users SET credits = credits - %s WHERE user_id = %s AND credits >= %s "
+                    "RETURNING credits", (COST, user_id, COST))
+        row = cur.fetchone()
+        if row:
+            cur.execute("""INSERT INTO video_jobs
+                (job_id, user_id, idempotency_key, request_id, prompt, status, credit_status)
+                VALUES (%s, %s, %s, %s, %s, 'QUEUED', 'RESERVED')
+                ON CONFLICT (user_id, idempotency_key) DO NOTHING""",
+                        (job_id, user_id, x_idempotency_key, request_id, prompt))
+            if cur.rowcount == 1:
+                remaining = row[0]
+            else:
+                duplicate = True
+                cur.connection.rollback()  # same key arrived twice: undo the hold
+ 
+    if remaining is None:
+        if x_idempotency_key and (existing := find_by_key(user_id, x_idempotency_key)):
+            return existing
+        raise HTTPException(409 if duplicate else 402, "Duplicate request" if duplicate else "Insufficient credits")
+ 
+    try:
+        r.rpush("video_jobs_queue", job_id)
+    except redis.RedisError:
+        logger.error("Queue push failed; worker will requeue",
+                     extra={"extra_fields": {"job_id": job_id, "request_id": request_id}})
     JOBS_CREATED.inc()
-    REQ_COUNT.labels(endpoint="/api/generate", status="202").inc()
-    REQ_LATENCY.labels(endpoint="/api/generate").observe(time.time() - start)
-    logger.info("Video job queued and credits reserved", extra={"extra_fields": {"request_id": req_id, "job_id": job_id, "user_id": x_user_id}})
-    return {"job_id": job_id, "status": "QUEUED", "credit_status": "RESERVED", "remaining_available_credits": row[0]}
-
+    logger.info("Job queued, credits reserved",
+                extra={"extra_fields": {"job_id": job_id, "request_id": request_id, "user_id": user_id}})
+    return {"job_id": job_id, "status": "QUEUED", "credit_status": "RESERVED",
+            "remaining_available_credits": remaining}
+ 
+ 
 @app.get("/api/jobs/{job_id}")
-def get_job_status(job_id: str, x_user_id: str = Header(default=None)):
-    if not x_user_id:
-        AUTH_FAILURES.inc()
-        raise HTTPException(status_code=401, detail="Unauthorized")
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT job_id, user_id, status, credit_status FROM video_jobs WHERE job_id = %s", (job_id,))
-    job = cur.fetchone()
-    cur.close()
-    conn.close()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-    # Authorization / IDOR Prevention: User A cannot view User B's job
-    if job[1] != x_user_id:
-        AUTH_FAILURES.inc()
-        REQ_COUNT.labels(endpoint="/api/jobs", status="403").inc()
-        raise HTTPException(status_code=403, detail="Forbidden: You cannot access another user's job")
-    REQ_COUNT.labels(endpoint="/api/jobs", status="200").inc()
-    return {"job_id": job[0], "owner": job[1], "status": job[2], "credit_status": job[3]}
+def get_job_status(job_id: str, x_api_key: str = Header(default=None)):
+    user_id = authenticate(x_api_key)
+    with db() as cur:
+        cur.execute("SELECT user_id, status, credit_status, attempts FROM video_jobs WHERE job_id = %s", (job_id,))
+        job = cur.fetchone()
+    if not job or job[0] != user_id:  # same answer for both, so job IDs don't leak
+        if job:
+            AUTH_FAILURES.inc()
+        raise HTTPException(404, "Job not found")
+    return {"job_id": job_id, "status": job[1], "credit_status": job[2], "attempts": job[3]}
+ 
